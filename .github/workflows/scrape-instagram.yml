@@ -1,0 +1,101 @@
+name: Scrape Instagram Data
+
+on:
+  schedule:
+    # Run every hour
+    - cron: '0 * * * *'
+  workflow_dispatch:  # Allow manual trigger
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v3
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.11'
+    
+    - name: Cache pip packages
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('scraper/requirements.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+    
+    - name: Install dependencies
+      run: |
+        cd scraper
+        pip install -r requirements.txt
+    
+    - name: Install Playwright browsers
+      run: |
+        cd scraper
+        python -m playwright install chromium
+    
+    - name: Run scraper
+      run: |
+        cd scraper
+        python scrape.py
+      continue-on-error: true
+    
+    - name: Check if database was updated
+      id: check_db
+      run: |
+        if [ -f "scraper/instagram_data.db" ]; then
+          echo "db_exists=true" >> $GITHUB_OUTPUT
+          echo "Database exists, size: $(ls -lh scraper/instagram_data.db | awk '{print $5}')"
+        else
+          echo "db_exists=false" >> $GITHUB_OUTPUT
+          echo "Database not found"
+        fi
+    
+    - name: Copy database to public folder
+      if: steps.check_db.outputs.db_exists == 'true'
+      run: |
+        mkdir -p public/data
+        cp scraper/instagram_data.db public/data/
+        cp scraper/last_scrape_summary.json public/data/ 2>/dev/null || echo "Summary not found"
+    
+    - name: Commit and push changes
+      if: steps.check_db.outputs.db_exists == 'true'
+      run: |
+        git config --local user.email "action@github.com"
+        git config --local user.name "GitHub Action"
+        git add public/data/
+        git add scraper/
+        
+        # Check if there are changes
+        if git diff --staged --quiet; then
+          echo "No changes to commit"
+        else
+          git commit -m "Update Instagram data - $(date +'%Y-%m-%d %H:%M:%S')"
+          git push
+        fi
+    
+    - name: Upload artifacts on failure
+      if: failure()
+      uses: actions/upload-artifact@v3
+      with:
+        name: scrape-failure-logs
+        path: |
+          scraper/*.json
+          scraper/*.log
+        retention-days: 7
+    
+    - name: Summary
+      run: |
+        echo "## Scrape Results" >> $GITHUB_STEP_SUMMARY
+        echo "" >> $GITHUB_STEP_SUMMARY
+        if [ -f "public/data/last_scrape_summary.json" ]; then
+          cat public/data/last_scrape_summary.json | python -m json.tool >> $GITHUB_STEP_SUMMARY
+        else
+          echo "Summary not available" >> $GITHUB_STEP_SUMMARY
+        fi
